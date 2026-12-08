@@ -1,0 +1,10 @@
+/target
+# Machine-specific paths for the Proton scripts.
+/scripts/local.env
+.idea/
+.vscode/
+.gpui-taste/
+*.log
+.claude/
+*.swp
+.DS_Store
