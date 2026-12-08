@@ -46,6 +46,7 @@ pub(crate) struct Shared {
     scale_bits: AtomicU32,
     pub(crate) hwnd: AtomicUsize,
     pub(crate) toggle_key: u16,
+    pub(crate) host_cursor: bool,
     pub(crate) hits: RwLock<HitGrid>,
     pub(crate) events: Mutex<VecDeque<InputEvent>>,
     pub(crate) frame: Mutex<Option<SharedFrame>>,
@@ -53,7 +54,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(toggle_key: u16, visible: bool) -> Self {
+    pub(crate) fn new(toggle_key: u16, visible: bool, host_cursor: bool) -> Self {
         Self {
             visible: AtomicBool::new(visible),
             keyboard_wanted: AtomicBool::new(false),
@@ -63,6 +64,7 @@ impl Shared {
             scale_bits: AtomicU32::new(1f32.to_bits()),
             hwnd: AtomicUsize::new(0),
             toggle_key,
+            host_cursor,
             hits: RwLock::new(HitGrid::default()),
             events: Mutex::new(VecDeque::new()),
             frame: Mutex::new(None),

@@ -45,6 +45,7 @@ pub struct Overlay {
     log_file: Option<PathBuf>,
     log_level: log::LevelFilter,
     font_fallback: String,
+    host_cursor: bool,
 }
 
 impl Overlay {
@@ -61,6 +62,7 @@ impl Overlay {
             log_file: default_log_file(),
             log_level: log::LevelFilter::Info,
             font_fallback: "Segoe UI".into(),
+            host_cursor: false,
         }
     }
 
@@ -118,12 +120,18 @@ impl Overlay {
         self
     }
 
+    /// Leaves the cursor image to the host, such as a game's own pointer, instead of GPUI's.
+    pub fn host_cursor(mut self, host_cursor: bool) -> Self {
+        self.host_cursor = host_cursor;
+        self
+    }
+
     /// Hooks the host's swap chains. GPUI starts on the first Present after this returns.
     pub fn install(self) -> Result<()> {
         logging::init(self.log_file, self.log_level);
         log::info!("gpui-hook {} installing ({:?})", env!("CARGO_PKG_VERSION"), self.threading);
 
-        let shared = Arc::new(shared::Shared::new(self.toggle_key, self.visible));
+        let shared = Arc::new(shared::Shared::new(self.toggle_key, self.visible, self.host_cursor));
         let backend = Arc::new(AtomicU8::new(0));
         let handle = OverlayHandle {
             shared: shared.clone(),

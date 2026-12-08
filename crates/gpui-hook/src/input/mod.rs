@@ -162,7 +162,7 @@ impl WindowThread {
             WM_SETCURSOR => {
                 let in_client = (lparam.0 & 0xFFFF) as u32 == HTCLIENT;
                 let (x, y) = cursor_in_client(hwnd)?;
-                if in_client && shared.wants_mouse_at(x, y) {
+                if in_client && !shared.host_cursor && shared.wants_mouse_at(x, y) {
                     apply_cursor(shared);
                     return Some(LRESULT(1));
                 }
@@ -417,6 +417,9 @@ fn raw_input(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn apply_cursor(shared: &Shared) {
+    if shared.host_cursor {
+        return;
+    }
     let id = shared.cursor_id();
     let cursor = unsafe { LoadCursorW(None, PCWSTR(id as usize as *const u16)) }.ok();
     unsafe { SetCursor(cursor) };
