@@ -1,6 +1,6 @@
 mod keys;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ static SUBCLASS_FAILED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static WINDOW_THREAD: RefCell<WindowThread> = RefCell::new(WindowThread::default());
+    /// The last cursor the host showed outside the overlay, replayed over it.
+    static HOST_CURSOR: Cell<Option<HCURSOR>> = const { Cell::new(None) };
 }
 
 /// Input state owned by the host's window thread.
@@ -88,6 +90,11 @@ pub(crate) fn nudge(shared: &Shared) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_SETCURSOR
+        && let Some(shared) = SHARED.get().filter(|shared| shared.host_cursor)
+    {
+        return host_set_cursor(shared, hwnd, msg, wparam, lparam);
+    }
     let handled = std::panic::catch_unwind(|| {
         let shared = SHARED.get()?;
         WINDOW_THREAD.with_borrow_mut(|thread| thread.handle(shared, hwnd, msg, wparam, lparam))
@@ -100,6 +107,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             call_original(hwnd, msg, wparam, lparam)
         }
     }
+}
+
+/// Lets the host pick its cursor, then keeps it over the overlay, where hosts tend to blank it.
+fn host_set_cursor(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Outside any borrow: the host may send itself messages from here.
+    let result = call_original(hwnd, msg, wparam, lparam);
+    let in_client = (lparam.0 & 0xFFFF) as u32 == HTCLIENT;
+    let over = in_client && cursor_in_client(hwnd).is_some_and(|(x, y)| shared.wants_mouse_at(x, y));
+    if !over {
+        let cursor = unsafe { GetCursor() };
+        if !cursor.is_invalid() {
+            HOST_CURSOR.set(Some(cursor));
+        }
+        return result;
+    }
+    match HOST_CURSOR.get() {
+        Some(cursor) => {
+            unsafe { SetCursor(Some(cursor)) };
+            // The host may have destroyed it since, which leaves no cursor at all.
+            if unsafe { GetCursor() } != cursor {
+                HOST_CURSOR.set(None);
+                load_cursor(shared);
+            }
+        }
+        None => {
+            load_cursor(shared);
+        }
+    }
+    LRESULT(1)
 }
 
 fn call_original(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -420,9 +456,13 @@ fn apply_cursor(shared: &Shared) {
     if shared.host_cursor {
         return;
     }
+    load_cursor(shared);
+}
+
+fn load_cursor(shared: &Shared) -> HCURSOR {
     let id = shared.cursor_id();
     let cursor = unsafe { LoadCursorW(None, PCWSTR(id as usize as *const u16)) }.ok();
-    unsafe { SetCursor(cursor) };
+    unsafe { SetCursor(cursor) }
 }
 
 fn cursor_in_client(hwnd: HWND) -> Option<(i32, i32)> {
