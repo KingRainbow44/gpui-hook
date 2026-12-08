@@ -43,6 +43,7 @@ pub struct Overlay {
     scale: Option<f32>,
     visible: bool,
     log_file: Option<PathBuf>,
+    log_append: bool,
     log_level: log::LevelFilter,
     font_fallback: String,
     host_cursor: bool,
@@ -60,6 +61,7 @@ impl Overlay {
             scale: None,
             visible: true,
             log_file: default_log_file(),
+            log_append: false,
             log_level: log::LevelFilter::Info,
             font_fallback: "Segoe UI".into(),
             host_cursor: false,
@@ -108,6 +110,12 @@ impl Overlay {
         self
     }
 
+    /// Should the log file be appended to instead of truncated at install?
+    pub fn log_append(mut self, append: bool) -> Self {
+        self.log_append = append;
+        self
+    }
+
     /// Sets how much gets logged; `GPUI_HOOK_LOG` still wins when it's set.
     pub fn log_level(mut self, level: log::LevelFilter) -> Self {
         self.log_level = level;
@@ -127,8 +135,8 @@ impl Overlay {
     }
 
     /// Hooks the host's swap chains. GPUI starts on the first Present after this returns.
-    pub fn install(self) -> Result<()> {
-        logging::init(self.log_file, self.log_level);
+    pub fn install(self) -> Result<OverlayHandle> {
+        logging::init(self.log_file, self.log_append, self.log_level);
         log::info!("gpui-hook {} installing ({:?})", env!("CARGO_PKG_VERSION"), self.threading);
 
         let shared = Arc::new(shared::Shared::new(self.toggle_key, self.visible, self.host_cursor));
@@ -145,10 +153,11 @@ impl Overlay {
             setup: self.setup,
             assets: self.assets,
             text_system,
-            handle,
+            handle: handle.clone(),
         };
         overlay::Runtime::install(shared, self.threading, self.scale, backend, launch)?;
-        hooks::install().context("installing the swap chain hooks")
+        hooks::install().context("installing the swap chain hooks")?;
+        Ok(handle)
     }
 }
 

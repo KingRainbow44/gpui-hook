@@ -97,7 +97,27 @@ pub(crate) fn nudge(shared: &Shared) {
     }
 }
 
+/// Gives the cursor back, then leaves every message to the host from here on.
+pub(crate) fn detach(shared: &Shared) {
+    let hwnd = HWND(shared.hwnd.load(Ordering::Acquire) as _);
+    if !hwnd.is_invalid() {
+        // Synchronous, so the window thread undoes its ShowCursor and clip before we stop.
+        let _ = unsafe { SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None) };
+    }
+    shared.stopped.store(true, Ordering::Release);
+    let subclassed = SUBCLASSED.lock();
+    if let Some(window) = *subclassed
+        && unsafe { GetWindowLongPtrW(HWND(window as _), GWLP_WNDPROC) } == wnd_proc as *const () as isize
+    {
+        unsafe { SetWindowLongPtrW(HWND(window as _), GWLP_WNDPROC, ORIGINAL_PROC.load(Ordering::Acquire)) };
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Someone may have subclassed on top of us, so we can't always leave the chain.
+    if SHARED.get().is_some_and(|shared| shared.is_stopped()) {
+        return call_original(hwnd, msg, wparam, lparam);
+    }
     if msg == WM_SETCURSOR
         && let Some(shared) = SHARED.get().filter(|shared| shared.host_cursor)
     {
@@ -174,7 +194,8 @@ unsafe extern "system" fn set_cursor(cursor: HCURSOR) -> HCURSOR {
     let window = SHARED.get().map(|shared| (shared, HWND(shared.hwnd.load(Ordering::Acquire) as _)));
     // Other threads (IME, other overlays) don't get to pick the host's cursor.
     let on_host = |hwnd: HWND| unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() };
-    let Some((shared, hwnd)) = window.filter(|&(_, hwnd)| !hwnd.is_invalid() && on_host(hwnd)) else {
+    let live = |&(shared, hwnd): &(&Arc<Shared>, HWND)| !shared.is_stopped() && !hwnd.is_invalid() && on_host(hwnd);
+    let Some((shared, hwnd)) = window.filter(live) else {
         return original_set_cursor(cursor);
     };
     if !over_overlay(shared, hwnd) {

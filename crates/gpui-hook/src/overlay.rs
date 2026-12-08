@@ -36,6 +36,7 @@ pub(crate) struct Runtime {
     dedicated_started: AtomicBool,
     frame_due: AtomicBool,
     resized: AtomicBool,
+    released: AtomicBool,
     client: Mutex<(Size<DevicePixels>, f32)>,
 }
 
@@ -60,6 +61,7 @@ impl Runtime {
                 dedicated_started: AtomicBool::new(false),
                 frame_due: AtomicBool::new(false),
                 resized: AtomicBool::new(false),
+                released: AtomicBool::new(false),
                 client: Mutex::new((size(DevicePixels(0), DevicePixels(0)), 1.0)),
             })
             .map_err(|_| anyhow!("the overlay is already installed"))
@@ -216,6 +218,10 @@ fn create_11on12(d3d12: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(ID
 /// Draws the overlay onto `swap_chain`'s next frame. Runs inside the host's Present.
 pub(crate) fn on_present(swap_chain: &IDXGISwapChain) {
     let Some(runtime) = RUNTIME.get() else { return };
+    if runtime.shared.is_stopped() {
+        drop_render_state(runtime);
+        return;
+    }
     let thread = unsafe { GetCurrentThreadId() };
     let owner = runtime.render_thread.load(Ordering::Acquire);
     if owner != 0 && owner != thread {
@@ -250,6 +256,10 @@ pub(crate) fn on_present(swap_chain: &IDXGISwapChain) {
 /// Lets go of the back buffers before the host's ResizeBuffers runs.
 pub(crate) fn on_resize_buffers() {
     let Some(runtime) = RUNTIME.get() else { return };
+    if runtime.shared.is_stopped() {
+        drop_render_state(runtime);
+        return;
+    }
     let thread = unsafe { GetCurrentThreadId() };
     match runtime.render_thread.load(Ordering::Acquire) {
         0 => {}
@@ -261,6 +271,33 @@ pub(crate) fn on_resize_buffers() {
         // Our state is the render thread's, so it lets go at its next Present.
         _ => runtime.resized.store(true, Ordering::Release),
     }
+}
+
+/// Drops this thread's D3D objects after a stop; the GPUI host leaks, it can't die mid-Present.
+fn drop_render_state(runtime: &Runtime) {
+    let thread = unsafe { GetCurrentThreadId() };
+    if let Some(mut state) = RENDER.with_borrow_mut(Option::take) {
+        state.release_back_buffers();
+        std::mem::forget(state.host.take());
+    }
+    let owner = runtime.render_thread.load(Ordering::Acquire);
+    if owner == 0 || owner == thread {
+        runtime.released.store(true, Ordering::Release);
+    }
+}
+
+/// Waits for the render thread to let go of the host's swap chain after a stop.
+pub(crate) fn release(timeout: Duration) {
+    let Some(runtime) = RUNTIME.get() else { return };
+    let deadline = std::time::Instant::now() + timeout;
+    while !runtime.released.load(Ordering::Acquire) && runtime.render_thread.load(Ordering::Acquire) != 0 {
+        if std::time::Instant::now() > deadline {
+            log::warn!("the render thread didn't present while stopping, its D3D objects stay alive");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runtime.shared.waker.wake();
 }
 
 fn present(
@@ -457,6 +494,10 @@ fn run_dedicated(luid: LUID) -> Result<()> {
     let (client, scale) = *runtime.client.lock();
     let mut host = Host::launch(launch, &device, &context, TargetMode::Shared, runtime.shared.clone(), client, scale)?;
     loop {
+        if runtime.shared.is_stopped() {
+            std::mem::forget(host);
+            return Ok(());
+        }
         runtime.shared.waker.wait(Duration::from_millis(16));
         let (client, scale) = *runtime.client.lock();
         // Input wakes us far more often than the host presents, so draws wait for one.

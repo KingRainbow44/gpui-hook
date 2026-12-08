@@ -39,6 +39,8 @@ pub(crate) enum InputEvent {
 /// State the host's window thread, its render thread and the GPUI thread all touch.
 pub(crate) struct Shared {
     pub(crate) visible: AtomicBool,
+    /// Set for good by `OverlayHandle::shutdown`; every hook passes straight through after.
+    pub(crate) stopped: AtomicBool,
     pub(crate) keyboard_wanted: AtomicBool,
     pub(crate) mouse_held: AtomicBool,
     capture: AtomicU8,
@@ -57,6 +59,7 @@ impl Shared {
     pub(crate) fn new(toggle_key: u16, visible: bool, host_cursor: bool) -> Self {
         Self {
             visible: AtomicBool::new(visible),
+            stopped: AtomicBool::new(false),
             keyboard_wanted: AtomicBool::new(false),
             mouse_held: AtomicBool::new(false),
             capture: AtomicU8::new(Capture::Hover as u8),
@@ -70,6 +73,10 @@ impl Shared {
             frame: Mutex::new(None),
             waker: Waker::default(),
         }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_visible(&self) -> bool {

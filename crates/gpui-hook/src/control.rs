@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use crate::shared::{Capture, Shared};
 
@@ -44,6 +45,13 @@ impl OverlayHandle {
 
     pub fn toggle(&self) {
         self.set_visible(!self.is_visible());
+    }
+
+    /// Stops the overlay for good so another copy can take over; the module must stay loaded.
+    pub fn shutdown(&self) {
+        self.set_visible(false);
+        crate::input::detach(&self.shared);
+        crate::overlay::release(Duration::from_secs(2));
     }
 
     pub fn capture(&self) -> Capture {

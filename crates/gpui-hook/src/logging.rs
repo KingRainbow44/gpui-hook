@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -15,8 +15,11 @@ struct HookLogger {
 
 static LOGGER: OnceLock<HookLogger> = OnceLock::new();
 
-pub(crate) fn init(path: Option<PathBuf>, level: log::LevelFilter) {
-    let file = path.and_then(|path| File::create(&path).ok()).map(Mutex::new);
+pub(crate) fn init(path: Option<PathBuf>, append: bool, level: log::LevelFilter) {
+    let open = |path: PathBuf| {
+        if append { OpenOptions::new().append(true).create(true).open(path) } else { File::create(path) }
+    };
+    let file = path.and_then(|path| open(path).ok()).map(Mutex::new);
     let logger = LOGGER.get_or_init(|| HookLogger { file });
     if log::set_logger(logger).is_ok() {
         let level = std::env::var("GPUI_HOOK_LOG")
