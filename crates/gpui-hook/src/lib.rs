@@ -120,7 +120,7 @@ impl Overlay {
         self
     }
 
-    /// Leaves the cursor image to the host, such as a game's own pointer, instead of GPUI's.
+    /// Wears the host's own cursor over the overlay, via a process-wide user32!SetCursor hook.
     pub fn host_cursor(mut self, host_cursor: bool) -> Self {
         self.host_cursor = host_cursor;
         self

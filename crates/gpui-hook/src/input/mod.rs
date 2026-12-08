@@ -1,22 +1,26 @@
 mod keys;
 
-use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PlatformInput,
     Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px,
 };
+use minhook::MinHook;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, s, w};
 
 use crate::shared::{Capture, InputEvent, Shared};
 
@@ -26,11 +30,12 @@ static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
 static SUBCLASSED: Mutex<Option<isize>> = Mutex::new(None);
 static SUBCLASS_FAILED: AtomicBool = AtomicBool::new(false);
+static SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// The last pointer the host chose outside the overlay, worn over it too.
+static HOST_CURSOR: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static WINDOW_THREAD: RefCell<WindowThread> = RefCell::new(WindowThread::default());
-    /// The last cursor the host showed outside the overlay, replayed over it.
-    static HOST_CURSOR: Cell<Option<HCURSOR>> = const { Cell::new(None) };
 }
 
 /// Input state owned by the host's window thread.
@@ -54,6 +59,9 @@ struct ForcedCursor {
 /// Subclasses the host window so its input reaches the overlay first.
 pub(crate) fn attach(shared: &Arc<Shared>, hwnd: HWND) {
     let _ = SHARED.set(shared.clone());
+    if shared.host_cursor {
+        hook_set_cursor();
+    }
     let mut subclassed = SUBCLASSED.lock();
     if *subclassed == Some(hwnd.0 as isize) {
         return;
@@ -109,33 +117,113 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// Lets the host pick its cursor, then keeps it over the overlay, where hosts tend to blank it.
+/// Wears the host's cursor over the overlay; outside it the host handles WM_SETCURSOR itself.
 fn host_set_cursor(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // Outside any borrow: the host may send itself messages from here.
-    let result = call_original(hwnd, msg, wparam, lparam);
     let in_client = (lparam.0 & 0xFFFF) as u32 == HTCLIENT;
-    let over = in_client && cursor_in_client(hwnd).is_some_and(|(x, y)| shared.wants_mouse_at(x, y));
-    if !over {
-        let cursor = unsafe { GetCursor() };
-        if !cursor.is_invalid() {
-            HOST_CURSOR.set(Some(cursor));
+    if !in_client || !over_overlay(shared, hwnd) {
+        // Outside any borrow: the host may send itself messages from here.
+        let result = call_original(hwnd, msg, wparam, lparam);
+        // Border resize arrows aren't the host's pick.
+        if in_client {
+            record(unsafe { GetCursor() });
         }
         return result;
     }
-    match HOST_CURSOR.get() {
-        Some(cursor) => {
-            unsafe { SetCursor(Some(cursor)) };
-            // The host may have destroyed it since, which leaves no cursor at all.
-            if unsafe { GetCursor() } != cursor {
-                HOST_CURSOR.set(None);
-                load_cursor(shared);
-            }
-        }
-        None => {
-            load_cursor(shared);
-        }
+    // Skipping the host keeps DefWindowProc from flashing the class arrow first.
+    let host = HCURSOR(HOST_CURSOR.load(Ordering::Relaxed) as _);
+    let worn = !host.is_invalid() && {
+        original_set_cursor(host);
+        unsafe { GetCursor() == host }
+    };
+    if !worn {
+        HOST_CURSOR.store(0, Ordering::Relaxed);
+        load_cursor(shared);
     }
     LRESULT(1)
+}
+
+fn over_overlay(shared: &Shared, hwnd: HWND) -> bool {
+    // Cheap checks first, SetCursor runs this on every call.
+    shared.is_visible()
+        && shared.capture() != Capture::None
+        && cursor_in_client(hwnd).is_some_and(|(x, y)| shared.wants_mouse_at(x, y))
+}
+
+/// Hooks SetCursor, guarding against hosts that call it outside WM_SETCURSOR.
+fn hook_set_cursor() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let hooked = unsafe { GetModuleHandleW(w!("user32.dll")) }
+            .ok()
+            .and_then(|user32| unsafe { GetProcAddress(user32, s!("SetCursor")) })
+            .ok_or(None)
+            .and_then(|target| {
+                let target = target as *mut c_void;
+                let original = unsafe { MinHook::create_hook(target, set_cursor as *mut c_void) }.map_err(Some)?;
+                SET_CURSOR.store(original as usize, Ordering::Release);
+                unsafe { MinHook::enable_hook(target) }.map_err(Some)
+            });
+        if let Err(status) = hooked {
+            log::error!("couldn't hook SetCursor ({status:?}), the overlay falls back to the WM_SETCURSOR seed");
+        }
+    });
+}
+
+/// Swaps whatever cursor the host sets over the overlay for its own.
+unsafe extern "system" fn set_cursor(cursor: HCURSOR) -> HCURSOR {
+    let window = SHARED.get().map(|shared| (shared, HWND(shared.hwnd.load(Ordering::Acquire) as _)));
+    // Other threads (IME, other overlays) don't get to pick the host's cursor.
+    let on_host = |hwnd: HWND| unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() };
+    let Some((shared, hwnd)) = window.filter(|&(_, hwnd)| !hwnd.is_invalid() && on_host(hwnd)) else {
+        return original_set_cursor(cursor);
+    };
+    if !over_overlay(shared, hwnd) {
+        record(cursor);
+        return original_set_cursor(cursor);
+    }
+    let host = HOST_CURSOR.load(Ordering::Relaxed);
+    if host == 0 {
+        // Adopt the first real pick, or it alternates with the arrow.
+        record(cursor);
+        return original_set_cursor(cursor);
+    }
+    let previous = original_set_cursor(HCURSOR(host as _));
+    // A destroyed handle fails and leaves the old cursor up, so wear the incoming one.
+    if unsafe { GetCursor() }.0 as isize != host {
+        if !record(cursor) {
+            HOST_CURSOR.store(0, Ordering::Relaxed);
+        }
+        return original_set_cursor(cursor);
+    }
+    previous
+}
+
+/// SetCursor past our detour, so our own picks are never recorded as the host's.
+fn original_set_cursor(cursor: HCURSOR) -> HCURSOR {
+    match SET_CURSOR.load(Ordering::Acquire) {
+        0 => unsafe { SetCursor(Some(cursor)) },
+        trampoline => {
+            // SAFETY: a nonzero SET_CURSOR is the trampoline MinHook made for SetCursor.
+            let original: unsafe extern "system" fn(HCURSOR) -> HCURSOR = unsafe { std::mem::transmute(trampoline) };
+            unsafe { original(cursor) }
+        }
+    }
+}
+
+/// Stores the cursor as the host's, unless it's null or the shared arrow.
+fn record(cursor: HCURSOR) -> bool {
+    let pick = !cursor.is_invalid() && Some(cursor) != system_arrow();
+    if pick {
+        HOST_CURSOR.store(cursor.0 as isize, Ordering::Relaxed);
+    }
+    pick
+}
+
+/// The shared IDC_ARROW, so an explicit SetCursor(arrow) doesn't replace the host's pick.
+fn system_arrow() -> Option<HCURSOR> {
+    static ARROW: OnceLock<isize> = OnceLock::new();
+    let arrow = *ARROW.get_or_init(|| unsafe { LoadCursorW(None, IDC_ARROW) }.map_or(0, |arrow| arrow.0 as isize));
+    (arrow != 0).then_some(HCURSOR(arrow as _))
 }
 
 fn call_original(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -462,7 +550,7 @@ fn apply_cursor(shared: &Shared) {
 fn load_cursor(shared: &Shared) -> HCURSOR {
     let id = shared.cursor_id();
     let cursor = unsafe { LoadCursorW(None, PCWSTR(id as usize as *const u16)) }.ok();
-    unsafe { SetCursor(cursor) }
+    original_set_cursor(cursor.unwrap_or_default())
 }
 
 fn cursor_in_client(hwnd: HWND) -> Option<(i32, i32)> {
